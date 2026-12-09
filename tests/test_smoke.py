@@ -7,6 +7,7 @@ import types
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("TRACER_CACHE", "0")  # tests reuse fake URLs; never read a persistent cache
 os.environ.setdefault("TRACER_LOCAL_MODELS", "0")  # deterministic heuristics; test_local_models opts in
 try:
     import httpx  # noqa
@@ -617,12 +618,109 @@ def test_groq_413_retry():
             os.environ["GROQ_API_KEY"] = old_key
 
 
+SNOPES_PAGE = (
+    '<html lang="en"><head><title>Is Apple shutting down iCloud?</title>'
+    '<meta property="article:published_time" content="__PUB__">'
+    '<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"NewsArticle",'
+    '"headline":"Is Apple shutting down iCloud?","author":{"@type":"Person","name":"A. Checker"}},'
+    '{"@type":"ClaimReview","claimReviewed":"Apple is shutting down iCloud","reviewRating":{"@type":"Rating",'
+    '"alternateName":"Pants on Fire"},"itemReviewed":{"@type":"Claim","author":{"@type":"Person","name":"rumor_guy"},'
+    '"datePublished":"__CLAIM__","appearance":[{"@type":"CreativeWork","url":"https://x.com/rumor_guy/status/9"}]}}]}'
+    '</script></head><body><article><p>' + "We found no announcement from Apple about ending iCloud. " * 12 +
+    '</p></article></body></html>')
+
+
+def test_page_extraction():
+    """One parse yields text, title, links, publication metadata and schema.org ClaimReview blocks."""
+    raw = SNOPES_PAGE.replace("__PUB__", "2026-03-02T09:00:00Z").replace("__CLAIM__", "2026-02-27")
+    p = scrape.parse_html(raw, "https://www.snopes.com/fact-check/icloud/")
+    m = p["meta"]
+    assert p["title"].startswith("Is Apple") and "no announcement" in p["text"]
+    assert m["published"].startswith("2026-03-02") and m["author"] == "A. Checker" and m["lang"] == "en", m
+    cr = m["claim_reviews"][0]
+    assert cr["rating"] == "Pants on Fire" and cr["claimant"] == "rumor_guy", cr
+    assert cr["claim_date"].startswith("2026-02-27") and cr["appearances"] == ["https://x.com/rumor_guy/status/9"]
+    # dates are only taken from the page's own markup: a date inside a LINKED url must not become the date
+    q = scrape.parse_html('<html><article><p>' + "Body text here. " * 30 + '<a href="https://a.org/2019/05/x">x</a>'
+                          '</p></article></html>', "https://b.org/y")
+    assert "published" not in q["meta"], q["meta"]
+    assert scrape.norm_date("1970-01-01") is None and scrape.norm_date("March 2, 2026").startswith("2026-03-02")
+    assert scrape.canonical_url("https://A.com/x?utm_source=t&id=3#f") == "https://a.com/x?id=3"
+
+
+def test_pdf_extraction():
+    try:
+        import io
+        from reportlab.pdfgen import canvas
+    except ImportError:
+        print("SKIP test_pdf_extraction (reportlab not installed)")
+        return
+    if not scrape.pypdf:
+        print("SKIP test_pdf_extraction (pypdf not installed)")
+        return
+    buf = io.BytesIO()
+    cv = canvas.Canvas(buf)
+    cv.setTitle("Order of the Court")
+    cv.drawString(72, 720, "The motion to dismiss is GRANTED.")
+    cv.save()
+    p = scrape.parse_pdf(buf.getvalue())
+    assert "motion to dismiss is GRANTED" in p["text"] and p["title"] == "Order of the Court", p
+    assert p["meta"]["format"] == "pdf"
+
+
+def test_claimreview_from_page_feeds_rating_and_origin():
+    """A fetched fact-check page's ClaimReview sets the item's rating, claimant and claim date, which reach the
+    fact-check consensus and the origin bullets, with no Google Fact Check API key."""
+    url = "https://www.snopes.com/fact-check/apple-icloud-shutdown/"
+    PAGES[url] = (SNOPES_PAGE.replace("__PUB__", (T0 + timedelta(hours=60)).isoformat())
+                  .replace("__CLAIM__", (T0 - timedelta(days=5)).strftime("%Y-%m-%d")))
+    try:
+        calls.update(da=0, expansion=0, analysis=0)
+        st = asyncio.run(pipeline.run_pipeline(CLAIM, rounds=1, mode="single"))
+    finally:
+        PAGES.pop(url, None)
+    e = next(e for e in st.pool.values() if e.url == url)
+    a = st.assign[e.id]
+    assert e.meta.get("claimreview_from") == "page" and e.meta["claimant"] == "rumor_guy", e.meta
+    assert a["rating"] == "false" and a["stance"] == "debunk" and a.get("claimreview"), a
+    cr = st.result["origin"]["claim_review"]
+    assert cr and cr["claimant"] == "rumor_guy" and "https://x.com/rumor_guy/status/9" in cr["appearances"], cr
+    assert any("Fact-checkers date the claim" in b for b in st.result["origin"]["evidence"])
+    assert st.result["timings"]["total"] >= 0 and "llm_analysis" in st.result["timings"]
+
+
+def test_slow_source_does_not_stall_discovery():
+    """A source that hangs is cut off at TRACER_SOURCE_TIMEOUT; the round finishes with the others."""
+    import time as _time
+    from tracer.models import State
+
+    async def hang(c, q):
+        await asyncio.sleep(30)
+        return []
+
+    saved, old_t = dict(sources.SOURCES), agents.SOURCE_TIMEOUT
+    sources.SOURCES["hang"] = hang
+    agents.SOURCE_TIMEOUT = 0.3
+    try:
+        st = State(CLAIM)
+        st.plan = {"hang": ["x"], "news": ["apple icloud"]}
+        t0 = _time.monotonic()
+        asyncio.run(agents.source_discovery(None, st))
+        assert _time.monotonic() - t0 < 2, "discovery waited for the hanging source"
+        assert st.pool and any("timed out" in ev["message"] for ev in st.events), st.events
+    finally:
+        sources.SOURCES.clear()
+        sources.SOURCES.update(saved)
+        agents.SOURCE_TIMEOUT = old_t
+
+
 if __name__ == "__main__":
     setup()
     for t in (test_mutation_labels, test_scrape_links, test_local_matching, test_json_extraction, test_pipeline,
               test_single_call_pipeline, test_langgraph_wiring, test_llm_routing, test_stance_and_matching_accuracy,
               test_verdict_checks, test_local_models,
               test_image_provenance, test_recent_sources,
-              test_groq_413_retry):
+              test_groq_413_retry, test_page_extraction, test_pdf_extraction,
+              test_claimreview_from_page_feeds_rating_and_origin, test_slow_source_does_not_stall_discovery):
         t()
         print("PASS", t.__name__)

@@ -62,6 +62,8 @@ class State:
         self.origin_rejected: list[str] = []  # origin candidates the analysis model says do not state the claim
         self.evidence_pack: list[dict] = []  # ranked evidence sent to the consolidated analysis
         self.result: dict = {}
+        self.timings: dict = {}  # phase -> seconds (single mode)
+        self.bg_tasks: list = []  # background lookups started mid-phase (primary-page archive dates)
         self.events: list[dict] = []
         self.on_event = on_event
 

@@ -10,3 +10,5 @@ tests/
 tracer.db
 .venv/
 venv/
+
+.tracer_cache.sqlite*

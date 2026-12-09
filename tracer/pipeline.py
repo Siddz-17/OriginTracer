@@ -11,6 +11,9 @@ expansion -> discovery -> matcher -> origin -> evidence -> factcheck -> devil --
                  ^                                                      |
                  +------------------- follow-up queries -----------------+
 """
+import asyncio
+import time
+from contextlib import asynccontextmanager
 from typing import Any, TypedDict
 
 import httpx
@@ -29,9 +32,25 @@ class Flow(TypedDict, total=False):
 
 
 # ------------------------------------------------------------------ single-call mode
+@asynccontextmanager
+async def phase(st, name):
+    """Wall-clock time per phase -> st.timings (shown in the report and the API result)."""
+    t0 = time.monotonic()
+    try:
+        yield
+    finally:
+        st.timings[name] = round(st.timings.get(name, 0) + time.monotonic() - t0, 2)
+
+
+async def _noop():
+    return None
+
+
 async def run_single(c, st, rounds=2, depth=3, archive=True):
+    t_run = time.monotonic()
     if st.image_src:
-        await analyze_image_step(c, st)
+        async with phase(st, "image"):
+            await analyze_image_step(c, st)
     plan, st.paraphrases, st.orgs, st.base_query = local.expand_queries(st.claim)
     st.plan = {k: v for k, v in plan.items() if k in sources.SOURCES}
     if "reddit" in sources.SOURCES:
@@ -40,8 +59,10 @@ async def run_single(c, st, rounds=2, depth=3, archive=True):
                          f"(no LLM); base query '{st.base_query}'")
     for r in range(max(1, rounds)):
         st.emit("pipeline", f"retrieval round {r + 1}/{max(1, rounds)}")
-        await agents.source_discovery(c, st)
-        n = local.match_items(st)
+        async with phase(st, f"discovery_round{r + 1}"):
+            await agents.source_discovery(c, st)
+        async with phase(st, "matching"):
+            n = local.match_items(st)
         st.emit("matcher", f"{n} new items match the claim locally ({len(st.assign)} total, "
                            f"{sum(1 for a in st.assign.values() if a.get('outlet_tier'))} from reputable outlets, "
                            f"{sum(1 for a in st.assign.values() if a.get('stance') == 'debunk')} debunk-stance)")
@@ -56,14 +77,22 @@ async def run_single(c, st, rounds=2, depth=3, archive=True):
         st.emit("expansion", f"follow-up queries from matched headlines: {fu}")
     local.build_variants(st)
     st.emit("matcher", f"{len(st.variants)} variants by stated numbers/dates")
-    await agents.origin_tracer(c, st, archive=archive)
-    await agents.evidence_collection(c, st, depth=depth)
-    await agents.fact_checker_background(c, st)
+    # Archive first-capture lookups, article / citation fetching and Wikipedia are independent network work:
+    # run them together (they used to run one after another), then score the origin once page dates and
+    # ClaimReview claim dates have been folded in.
+    async with phase(st, "evidence+archive+wikipedia"):
+        await asyncio.gather(agents.archive_pass(c, st) if archive else _noop(),
+                             agents.evidence_collection(c, st, depth=depth),
+                             agents.fact_checker_background(c, st))
+    await agents.origin_tracer(c, st, archive=False)
     for k, r in enumerate(st.refs, 1):  # stable ids for the analysis prompt (P = primary/page, W = Wikipedia)
         r["label"] = f"{r['kind']}{sum(1 for x in st.refs[:k] if x['kind'] == r['kind'])}"
-    await analysis.consolidated_analysis(c, st, config.ANALYSIS_MAX_ITEMS, config.ANALYSIS_MAX_CHARS)
+    async with phase(st, "llm_analysis"):
+        await analysis.consolidated_analysis(c, st, config.ANALYSIS_MAX_ITEMS, config.ANALYSIS_MAX_CHARS)
     await agents.origin_tracer(c, st, archive=False, quiet=True)  # re-score origin with corrected stances
+    st.timings["total"] = round(time.monotonic() - t_run, 2)
     agents.build_result(st)
+    st.emit("pipeline", "timings (s): " + ", ".join(f"{k} {v}" for k, v in st.timings.items()))
     st.emit("judge", f"final verdict {st.result['verdict']} confidence {st.result['confidence']}")
 
 

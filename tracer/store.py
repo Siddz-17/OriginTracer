@@ -74,7 +74,9 @@ class Store:
                     run_id=rid, eid=e.id, source=e.source, url=e.url, author=e.author, ts=e.ts, eff_ts=e.eff_ts,
                     text=e.text, engagement=e.engagement, variant=(st.assign.get(e.id) or {}).get("variant"),
                     stance=(st.assign.get(e.id) or {}).get("stance"),
-                    meta={k: v for k, v in e.meta.items() if k in ("links", "quotes", "at_uri", "subreddit", "resolved_url")})
+                    meta={k: v for k, v in e.meta.items() if k in ("links", "quotes", "at_uri", "subreddit", "resolved_url", "published", "date_from",
+                                                                       "rating", "claim_reviewed", "claimant", "claim_date",
+                                                                       "claim_appearances")})
                     for e in ev.values()])
             if st.variants:
                 counts = {}
