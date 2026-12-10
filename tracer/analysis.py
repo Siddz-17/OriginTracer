@@ -79,6 +79,8 @@ def _pack(st, items):
             "id": x["id"], "type": x["kind"], "weight": x["weight"], "outlet": x["outlet"],
             "reputable": x["tier"], "date": x["date"], "stance_guess": x.get("stance"),
             "fact_check_rating": x.get("rating"),
+            # the exact claim a fact-check rated (from its ClaimReview markup): lets the model check SCOPE
+            "fact_check_of": x.get("reviewed_claim"), "claim_made_by": x.get("claimant"),
             "title": x["title"], "text": x["text"] if x["text"][:150] != x["title"][:150] else None,
             "url": x["url"]}.items() if v not in (None, "", [])} for x in items],
         "origin_analysis": None if not top else {

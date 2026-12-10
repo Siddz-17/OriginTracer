@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from . import cache
 from .classify import UTC, parse_iso
 from .config import BROWSER_UA, DEFAULT_FEEDS, UA
 from .outlets import FACT_CHECK, MAJOR, WIRE, site_groups
@@ -339,22 +340,47 @@ async def _reddit_token(c):
     return _reddit_tok["v"]
 
 
+_FEED_TTL = float(os.getenv("TRACER_FEED_TTL", "300"))
+_feed_cache: dict = {"ts": 0.0, "items": None}
+_feed_lock = asyncio.Lock()
+
+
+async def _feed_items(c):
+    """All TRACER_FEEDS items, downloaded once (in parallel) and shared by every query for TRACER_FEED_TTL
+    seconds. The feeds do not depend on the query, yet they used to be re-downloaded one after another for
+    every news query (7 feeds x 5 queries x 2 rounds = 70 sequential requests per run)."""
+    async with _feed_lock:
+        if _feed_cache["items"] is not None and time.monotonic() - _feed_cache["ts"] < _FEED_TTL:
+            return _feed_cache["items"]
+        feeds = [f.strip() for f in os.getenv("TRACER_FEEDS", ",".join(DEFAULT_FEEDS)).split(",") if f.strip()]
+
+        async def one(f):
+            rr = await c.get(f, headers={"User-Agent": BROWSER_UA}, timeout=10.0)
+            return list(_rss_items(rr.content, urlparse(f).netloc.removeprefix("www.").removeprefix("feeds.")))
+
+        res = await asyncio.gather(*(one(f) for f in feeds), return_exceptions=True)
+        items = []
+        for f, r in zip(feeds, res):
+            if isinstance(r, Exception):
+                logger.debug("news/feed %s failed: %s", f, r)
+            else:
+                items += r
+        _feed_cache.update(ts=time.monotonic(), items=items)
+        return items
+
+
 async def news(c, q):
-    out = []
-    try:
-        out += await google_news(c, q)
-    except Exception as e:
-        logger.error("news/google: query %r failed: %s: %s", q, type(e).__name__, e)
     toks = [t.lower() for t in re.findall(r"\w{4,}", q)]
     need = min(2, len(toks))
-    for f in os.getenv("TRACER_FEEDS", ",".join(DEFAULT_FEEDS)).split(","):
-        try:
-            rr = await c.get(f.strip(), headers={"User-Agent": BROWSER_UA})
-            for it in _rss_items(rr.content, urlparse(f.strip()).netloc.removeprefix("www.").removeprefix("feeds.")):
-                if sum(t in it["text"].lower() for t in toks) >= need:
-                    out.append(it)
-        except Exception as e:
-            logger.debug("news/feed %s failed: %s", f.strip(), e)
+    res = await asyncio.gather(google_news(c, q), _feed_items(c), return_exceptions=True)
+    out = []
+    if isinstance(res[0], Exception):
+        logger.error("news/google: query %r failed: %s: %s", q, type(res[0]).__name__, res[0])
+    else:
+        out += res[0]
+    if not isinstance(res[1], Exception):
+        out += [dict(it, meta=dict(it["meta"])) for it in res[1]
+                if sum(t in it["text"].lower() for t in toks) >= need]
     return out
 
 
@@ -452,7 +478,8 @@ async def wikipedia(c, q):
 
 async def wayback_first(c, url):
     r = await c.get("https://web.archive.org/cdx/search/cdx", params={
-        "url": url, "output": "json", "limit": 1, "fl": "timestamp", "filter": "statuscode:200"})
+        "url": url, "output": "json", "limit": 1, "fl": "timestamp", "filter": "statuscode:200"},
+        timeout=ARCHIVE_TIMEOUT)
     rows = r.json()
     if len(rows) > 1:
         return datetime.strptime(rows[1][0], "%Y%m%d%H%M%S").replace(tzinfo=UTC)
@@ -461,6 +488,7 @@ async def wayback_first(c, url):
 
 _ATODAY_FIRST = re.compile(r'rel="first memento"; datetime="([^"]+)"')
 ARCHIVE_TODAY = os.getenv("TRACER_ARCHIVE_TODAY", "1") == "1"
+ARCHIVE_TIMEOUT = float(os.getenv("TRACER_ARCHIVE_TIMEOUT", "8"))
 
 
 async def archive_today_first(c, url):
@@ -470,7 +498,7 @@ async def archive_today_first(c, url):
         return None
     # plain HTTP: archive.today's TLS endpoints time out for non-browser clients; the TimeMap is public metadata
     r = await c.get(f"http://archive.ph/timemap/{url}", headers={"User-Agent": BROWSER_UA},
-                    timeout=httpx.Timeout(15.0, connect=8.0))
+                    timeout=httpx.Timeout(ARCHIVE_TIMEOUT, connect=5.0))
     if r.status_code != 200:
         return None
     m = _ATODAY_FIRST.search(r.text)
@@ -483,10 +511,19 @@ async def archive_today_first(c, url):
 
 
 async def first_capture(c, url):
-    """Earliest archive capture across the Wayback Machine and archive.today -> (datetime, archive) or None."""
+    """Earliest archive capture across the Wayback Machine and archive.today -> (datetime, archive) or None.
+    Cached (tracer.cache): a URL's first capture never changes once found."""
+    hit = cache.get("capture", url)
+    if hit is not cache.MISS:
+        return (parse_iso(hit[0]), hit[1]) if hit else None
     res = await asyncio.gather(wayback_first(c, url), archive_today_first(c, url), return_exceptions=True)
     hits = [(d, name) for d, name in zip(res, ("wayback", "archive.today")) if isinstance(d, datetime)]
-    return min(hits) if hits else None
+    best = min(hits) if hits else None
+    if best:
+        cache.put("capture", url, [best[0].isoformat(), best[1]])
+    elif not all(isinstance(r, Exception) for r in res):  # a real "no capture", not a network failure
+        cache.put("capture", url, None, cache.TTL["capture_none"])
+    return best
 
 
 # ------------------------------------------------------------------ recency + extra free sources (no keys)

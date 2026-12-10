@@ -162,4 +162,6 @@ def render_report(st):
         a = st.assign[e.id]
         adj = "yes" if e.first_capture and e.first_capture < e.ts else ""
         L.append(f"| {e.id} | {e.ts:%Y-%m-%d %H:%M} | {adj} | {e.source} | {e.author} | {a.get('variant')} | {a.get('stance')} | {e.url} |")
+    if getattr(st, "timings", None):
+        L += ["\n## Run timings (seconds)\n", " | ".join(f"{k}: {v}" for k, v in st.timings.items())]
     return "\n".join(L)

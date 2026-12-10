@@ -35,3 +35,8 @@ Thumbs.db
 # evaluation data (CC BY-NC; fetch with python eval/download_data.py) and run outputs
 eval/data/
 eval/results/
+
+# OriginTracer page / archive cache (tracer/cache.py)
+.tracer_cache.sqlite*
+*.sqlite-wal
+*.sqlite-shm

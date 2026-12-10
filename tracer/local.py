@@ -508,7 +508,8 @@ def rank_evidence(st, max_items=30, max_chars=28000):
         tier = outlet_tier(r["url"])
         bonus = 1.0 if r["weight"] >= 0.75 else 0.0
         cands.append({"id": r["label"], "kind": r["type"], "weight": r["weight"], "url": r["url"],
-                      "outlet": _domain(r["url"]), "tier": tier, "date": r.get("first_capture"),
+                      "outlet": _domain(r["url"]), "tier": tier,
+                      "date": (r.get("published") or r.get("first_capture") or "")[:10] or None,
                       "title": (r.get("title") or "")[:160], "rel": rel,
                       "score": 0.5 * rel + 0.25 * r["weight"] + 0.15 * TIER_SCORE.get(tier, 0) + 0.1 * bonus,
                       "text": best_passage(prof, r.get("text", ""))})
@@ -519,7 +520,8 @@ def rank_evidence(st, max_items=30, max_chars=28000):
             continue
         dom = e.meta.get("outlet_domain") or _domain(e.meta.get("resolved_url") or e.url)
         tier = a.get("outlet_tier") or outlet_tier(dom) or outlet_tier(e.meta.get("resolved_url") or "")
-        kind = "fact_check" if tier == "fact_check" else ("social" if e.source in ("reddit", "bluesky", "mastodon", "hackernews") else "news")
+        # a page carrying schema.org ClaimReview markup is a fact-check even if the outlet is not on our list
+        kind = "fact_check" if tier == "fact_check" or a.get("claimreview") else ("social" if e.source in ("reddit", "bluesky", "mastodon", "hackernews") else "news")
         w = SOURCE_WEIGHTS.get(kind, 0.5)
         full = e.meta.get("fulltext") or ""
         rel = a.get("relevance", e.meta.get("relevance", 0.0))
@@ -530,6 +532,7 @@ def rank_evidence(st, max_items=30, max_chars=28000):
                       "outlet": dom or e.author, "tier": tier,
                       "date": None if e.meta.get("undated") else e.eff_ts.strftime("%Y-%m-%d"),
                       "title": e.text[:160], "rel": rel, "stance": a.get("stance"), "rating": rating,
+                      "reviewed_claim": e.meta.get("claim_reviewed"), "claimant": e.meta.get("claimant"),
                       "score": 0.5 * rel + 0.25 * w + 0.15 * TIER_SCORE.get(tier, 0) + 0.1 * bonus
                                + (0.05 if full else 0.0) + recency_bonus(e),
                       "text": text})

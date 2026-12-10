@@ -5,21 +5,47 @@
 Modules are referenced as `llm.`, `sources.`, `scrape.` so tests can monkeypatch them.
 """
 import asyncio
+import itertools
 import json
 import os
 import re
+import time
 from collections import Counter, defaultdict
 from datetime import timedelta
 from urllib.parse import urlparse
 
 from . import config, llm, local, scrape, sources
-from .classify import SOURCE_WEIGHTS, TERMINAL, classify_url
+from .classify import SOURCE_WEIGHTS, TERMINAL, classify_url, parse_iso
 from .llm import NoJsonReturned
 from .mutation import MUTATION_LABELS, refine_mutations
 from .provenance import origin_analysis
 from .scoring import compute_confidence, source_weight
 
 WAYBACK_MAX_LEAD = timedelta(days=int(os.getenv("WAYBACK_MAX_LEAD_DAYS", "45")))
+# Speed knobs: no single slow source, archive or web server may hold a run hostage.
+SOURCE_TIMEOUT = float(os.getenv("TRACER_SOURCE_TIMEOUT", "20"))      # per discovery query
+ARCHIVE_SECONDS = float(os.getenv("TRACER_ARCHIVE_SECONDS", "20"))    # whole Wayback/archive.today pass
+ARCHIVE_CONCURRENCY = int(os.getenv("TRACER_ARCHIVE_CONCURRENCY", "10"))
+EVIDENCE_SECONDS = float(os.getenv("TRACER_EVIDENCE_SECONDS", "45"))  # whole article/citation fetching pass
+FETCH_CONCURRENCY = int(os.getenv("TRACER_FETCH_CONCURRENCY", "12"))
+DECODE_CONCURRENCY = int(os.getenv("TRACER_DECODE_CONCURRENCY", "6"))  # Google News link decoding
+# A page's own publication date replaces a crawler's "seen" date when it is at most this much earlier.
+PAGE_DATE_MAX_LEAD = timedelta(days=int(os.getenv("PAGE_DATE_MAX_LEAD_DAYS", "120")))
+
+
+async def within(seconds, coros):
+    """Run coroutines concurrently; whatever is unfinished after `seconds` is cancelled. Returns #cancelled."""
+    tasks = [asyncio.ensure_future(x) for x in coros]
+    if not tasks:
+        return 0
+    _, pending = await asyncio.wait(tasks, timeout=seconds)
+    for t in pending:
+        t.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    return len(pending)
+
+
 DEBUNK_RE = re.compile(r"debunk|fact.?check|false|hoax|retract|correction|denied|misleading|no evidence", re.I)
 
 
@@ -78,9 +104,12 @@ async def source_discovery(c, st):
         for q in (qs or [])[:6]:
             if src in sources.SOURCES and (src, q) not in st.queries_used:
                 st.queries_used.add((src, q))
-                jobs.append((src, q, sources.SOURCES[src](c, q)))
+                jobs.append((src, q, asyncio.wait_for(sources.SOURCES[src](c, q), SOURCE_TIMEOUT)))
     results = await asyncio.gather(*(j[2] for j in jobs), return_exceptions=True)
     for (src, q, _), res in zip(jobs, results):
+        if isinstance(res, asyncio.TimeoutError):
+            st.emit("discovery", f"! {src} '{q[:40]}' timed out after {SOURCE_TIMEOUT:.0f}s; continuing without it")
+            continue
         if isinstance(res, Exception):
             st.emit("discovery", f"! {src} '{q[:40]}' failed: {type(res).__name__}: {str(res)[:120]}")
             continue
@@ -176,7 +205,7 @@ async def archive_pass(c, st, limit=25):
     ev = st.by_id()
     targets = sorted((ev[i] for i in st.assign if i in ev and ev[i].url not in st.archive_tried
                       and "news.google.com" not in ev[i].url), key=lambda e: e.ts)[:limit]
-    sem = asyncio.Semaphore(5)
+    sem = asyncio.Semaphore(ARCHIVE_CONCURRENCY)
 
     async def one(e):
         async with sem:
@@ -196,9 +225,10 @@ async def archive_pass(c, st, limit=25):
             e.first_capture = fc
             e.meta["first_capture_archive"] = archive
 
-    await asyncio.gather(*(one(e) for e in targets))
+    late = await within(ARCHIVE_SECONDS, (one(e) for e in targets))
     moved = sum(1 for e in targets if e.first_capture and e.first_capture < e.ts)
-    st.emit("origin", f"Wayback + archive.today: checked {len(targets)} URLs, {moved} pushed earlier")
+    st.emit("origin", f"Wayback + archive.today: checked {len(targets) - late} URLs, {moved} pushed earlier"
+                      + (f" ({late} skipped at the {ARCHIVE_SECONDS:.0f}s archive budget)" if late else ""))
 
 
 async def origin_tracer(c, st, archive=True, quiet=False):
@@ -275,86 +305,194 @@ async def _sec_search(c, st):
         st.emit("evidence", f"! SEC search failed: {type(ex).__name__}")
 
 
+async def _ref_capture(c, r):
+    """When did the Wayback Machine first see this primary page? (archived-page history)"""
+    try:
+        ts = await sources.wayback_first(c, r["url"])
+        r["first_capture"] = ts.isoformat() if ts else None
+    except Exception:
+        r["first_capture"] = None
+
+
+def _start_ref_capture(c, st, r):
+    """Look up a primary document's first capture in the background while other pages are still downloading,
+    instead of after the whole fetching pass."""
+    if r is None or r["kind"] != "P" or "first_capture" in r or r.get("_capturing"):
+        return
+    r["_capturing"] = True
+    st.bg_tasks.append(asyncio.ensure_future(_ref_capture(c, r)))
+
+
+def _enrich_item(st, e, pg):
+    """Fold what an article page says about itself back into the discovered item: full text, the page's own
+    publication date (fixes undated web results and crawler "seen" dates), author / site, and any embedded
+    schema.org ClaimReview (rating, the claim reviewed, claimant, claim date, where the claim appeared)."""
+    if len(pg.text) > 200:
+        e.meta["fulltext"] = pg.text  # body text feeds evidence ranking passages
+    m = pg.meta or {}
+    for k in ("author", "sitename", "canonical", "lang"):
+        if m.get(k):
+            e.meta["page_" + k] = m[k]
+    pub = parse_iso(m.get("published") or "")
+    if pub:
+        e.meta["published"] = pub.isoformat()
+        if e.meta.get("undated"):
+            e.ts, e.meta["undated"], e.meta["date_from"] = pub, False, "page"
+        elif e.source in ("gdelt", "duckduckgo", "websearch") and e.ts - PAGE_DATE_MAX_LEAD <= pub < e.ts - timedelta(hours=1):
+            # GDELT / search engines report when they SAW the page; the page states when it was PUBLISHED
+            e.meta["seen_ts"], e.ts, e.meta["date_from"] = e.ts.isoformat(), pub, "page"
+    reviews = m.get("claim_reviews") or []
+    if not reviews:
+        return
+    prof = local.claim_profile(st.claim)
+    scored = sorted(((local.relevance(prof, r.get("claim") or ""), k, r) for k, r in enumerate(reviews)), reverse=True)
+    rel, _, best = scored[0]
+    if rel < 0.3 and len(reviews) > 1:  # multi-claim page and none of its reviews is about this claim
+        return
+    e.meta["claimreview_from"] = "page"
+    if best.get("claim"):
+        e.meta["claim_reviewed"] = best["claim"]
+    for k in ("rating", "claimant", "claim_date"):
+        if best.get(k) and not e.meta.get(k):
+            e.meta[k] = best[k]
+    if best.get("appearances"):
+        e.meta["claim_appearances"] = best["appearances"]
+    a = st.assign.get(e.id)
+    if a is not None:
+        a["claimreview"] = True
+        rating = local.fact_check_rating(e.text, e.meta)
+        if rating:
+            a["rating"] = rating
+            a["stance"] = local.stance(e.text, prof, e.meta, a.get("outlet_tier") or "fact_check")
+
+
 async def _trace_citations(c, st, max_depth=3, budget=None):
-    budget = budget or config.FETCH_BUDGET
+    """Download matched articles (best outlets first) and follow their outbound citations toward primary
+    sources, up to `max_depth` hops and `budget` pages.
+
+    A pool of FETCH_CONCURRENCY workers pulls from one priority queue (depth, then rank), so Google News
+    decoding, downloading and parsing overlap, and a slow page delays only itself. (The previous version went
+    level by level: every Google link was decoded before any page was fetched, and each level waited for its
+    slowest page.) The whole pass stops at EVIDENCE_SECONDS."""
+    budget = [budget or config.FETCH_BUDGET]
     ev = st.by_id()
     matched = sorted((ev[i] for i in st.assign if i in ev), key=lambda e: e.eff_ts)
-    seeds, n_news = [], 0
     # Fetch full articles from fact-checkers / wire services / major outlets first, then the most relevant rest.
     news_candidates = sorted((e for e in matched if e.source in ("news", "gdelt", "duckduckgo", "websearch", "hackernews")),
                              key=lambda e: -(local.outlet_score(e) + st.assign[e.id].get("relevance", 0)
                                              + (0.3 if st.assign[e.id].get("stance") == "debunk" else 0)
                                              + (0.2 if e.meta.get("recent_search") else 0)))[:config.FETCH_ARTICLES]
-    sem = asyncio.Semaphore(4)  # Google News decoding hits Google; keep it gentle
+    q, seq = asyncio.PriorityQueue(), itertools.count()
+    queued = set()
+    claimed = {scrape.canonical_url(u) for u in st.fetched}
+    article_of, done = {}, {}  # canonical url -> items waiting for its text / fetched page
+    dec_sem = asyncio.Semaphore(DECODE_CONCURRENCY)  # Google News decoding hits Google; keep it gentle
+    stats = {"news": 0, "fetched": 0, "decode_fail": 0}
 
-    async def _resolve_news(e):
-        u = e.url
-        if "news.google.com" in u:
-            async with sem:
-                ru = e.meta.get("resolved_url") or await scrape.resolve_redirect(u, c)
-            if ru:
-                e.meta["resolved_url"] = ru
-                return ru
-            return None
-        return u
+    def push(depth, u, path, item=None):
+        key = ("item", item.id) if item is not None else scrape.canonical_url(u)
+        if key in queued or (item is None and key in claimed):
+            return
+        queued.add(key)
+        q.put_nowait((depth, next(seq), u, path, item))
 
-    resolved_news = await asyncio.gather(*(_resolve_news(e) for e in news_candidates), return_exceptions=True)
-    article_of = {}
-    for e, ru in zip(news_candidates, resolved_news):
-        if ru and not isinstance(ru, Exception):
-            seeds.append((ru, [ru]))
-            article_of[ru] = e
-            n_news += 1
-
+    for e in news_candidates:
+        push(0, e.meta.get("resolved_url") or e.url, None, e)
     for e in matched:
         for l in e.meta.get("links", []):
             if classify_url(l) != "social":
-                seeds.append((l, [e.url, l]))
+                push(0, l, [e.url, l])
                 st.cite_edges.append((e.url, l))
-    level, seen = [], set()
-    for u, p in seeds:
-        if u not in st.fetched and u not in seen:
-            seen.add(u)
-            level.append((u, p))
-    for depth in range(max_depth):
-        if not level or budget <= 0:
-            break
-        batch, level = level[:budget], level[budget:]
-        budget -= len(batch)
-        pages = await asyncio.gather(*(scrape.fetch_page(c, u) for u, _ in batch), return_exceptions=True)
-        nxt = []
-        for (u, path), pg in zip(batch, pages):
-            st.fetched.add(u)
-            kind = _official_type(st, u)
-            if u in article_of and not isinstance(pg, Exception) and len(pg.text) > 200:
-                article_of[u].meta["fulltext"] = pg.text  # body text feeds evidence ranking passages
-            if isinstance(pg, Exception):
-                st.chains.append({"path": path, "resolved": kind in TERMINAL, "end": kind, "note": "unreachable"})
+
+    async def process(depth, u, path, item):
+        if budget[0] <= 0:
+            return
+        if item is not None:
+            if "news.google.com" in u:
+                async with dec_sem:
+                    ru = await scrape.resolve_redirect(u, c)
+                if not ru:
+                    stats["decode_fail"] += 1
+                    return
+                item.meta["resolved_url"] = u = ru
+            path = [u]
+            stats["news"] += 1
+        key = scrape.canonical_url(u)
+        if item is not None:
+            if key in done:  # another item already brought this article in
+                if not isinstance(done[key], Exception):
+                    _enrich_item(st, item, done[key])
+                return
+            article_of.setdefault(key, []).append(item)
+        if key in claimed:  # being fetched by another worker; it will enrich the waiting items
+            return
+        claimed.add(key)
+        budget[0] -= 1
+        st.fetched.add(u)
+        try:
+            pg = await scrape.fetch_page(c, u)
+        except Exception as ex:
+            pg = ex
+        done[key] = pg
+        kind = _official_type(st, u)
+        if isinstance(pg, Exception):
+            st.chains.append({"path": path, "resolved": kind in TERMINAL, "end": kind, "note": "unreachable"})
+            return
+        stats["fetched"] += 1
+        for it in article_of.get(key, []):
+            _enrich_item(st, it, pg)
+        if kind in TERMINAL:
+            st.add_ref("P", u, pg.title or u, pg.text, kind, via=pg.via, published=(pg.meta or {}).get("published"))
+            st.chains.append({"path": path, "resolved": True, "end": kind})
+            _start_ref_capture(c, st, st.refs[-1] if st.refs and st.refs[-1]["url"] == u else None)
+            return
+        host = urlparse(u).netloc
+        cands = []
+        for l in pg.links:
+            k = classify_url(l)
+            if k == "social" or (urlparse(l).netloc == host and k not in TERMINAL):
                 continue
-            if kind in TERMINAL:
-                st.add_ref("P", u, pg.title or u, pg.text, kind, via=pg.via)
-                st.chains.append({"path": path, "resolved": True, "end": kind})
-                continue
-            host = urlparse(u).netloc
-            cands = []
-            for l in pg.links:
-                k = classify_url(l)
-                if k == "social" or (urlparse(l).netloc == host and k not in TERMINAL):
-                    continue
-                cands.append((SOURCE_WEIGHTS.get(k, 0.4), l))
-            cands.sort(reverse=True)
+            cands.append((SOURCE_WEIGHTS.get(k, 0.4), l))
+        cands.sort(reverse=True)
+        if not cands:
+            st.chains.append({"path": path, "resolved": False, "end": kind, "note": "no outbound citations"})
+            return
+        if depth >= max_depth - 1:
             for _, l in cands[:6]:
                 st.cite_edges.append((u, l))
-                if l not in st.fetched and l not in seen:
-                    seen.add(l)
-                    nxt.append((l, path + [l]))
-            if not cands:
-                st.chains.append({"path": path, "resolved": False, "end": kind, "note": "no outbound citations"})
-            elif depth == max_depth - 1:
-                st.chains.append({"path": path, "resolved": False, "end": kind, "note": "depth limit"})
-        level = nxt + level
+            st.chains.append({"path": path, "resolved": False, "end": kind, "note": "depth limit"})
+            return
+        for _, l in cands[:6]:
+            st.cite_edges.append((u, l))
+            push(depth + 1, l, path + [l])
+
+    async def worker():
+        while True:
+            depth, _, u, path, item = await q.get()
+            try:
+                await process(depth, u, path, item)
+            except Exception as ex:  # one bad page must never kill the pool
+                st.emit("evidence", f"! {u[:80]}: {type(ex).__name__}: {str(ex)[:100]}")
+            finally:
+                q.task_done()
+
+    t0 = time.monotonic()
+    workers = [asyncio.create_task(worker()) for _ in range(max(1, FETCH_CONCURRENCY))]
+    try:
+        await asyncio.wait_for(q.join(), EVIDENCE_SECONDS)
+    except asyncio.TimeoutError:
+        st.emit("evidence", f"evidence time budget ({EVIDENCE_SECONDS:.0f}s) reached; {q.qsize()} queued pages skipped")
+    finally:
+        for w in workers:
+            w.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
     res = sum(1 for ch in st.chains if ch["resolved"])
-    st.emit("evidence", f"{len(st.chains)} citation chains, {res} reached a primary-type source")
+    dated = sum(1 for e in news_candidates if e.meta.get("date_from") == "page")
+    reviews = sum(1 for e in news_candidates if e.meta.get("claimreview_from") == "page")
+    st.emit("evidence", f"{stats['fetched']} pages in {time.monotonic() - t0:.1f}s ({stats['news']} articles"
+                        + (f", {stats['decode_fail']} Google links undecodable" if stats["decode_fail"] else "")
+                        + f"); {len(st.chains)} citation chains, {res} reached a primary-type source; "
+                        f"{dated} dates corrected from page metadata, {reviews} ClaimReview ratings read from pages")
 
 
 async def evidence_collection(c, st, depth=3):
@@ -370,18 +508,17 @@ async def evidence_collection(c, st, depth=3):
         else:
             t = classify_url(u)
             st.add_ref("P", u, p.title or u, p.text, t if t in TERMINAL else "institutional", via=p.via,
-                       note="user-supplied primary source")
-    sem = asyncio.Semaphore(5)
-
-    async def cap(r):  # archived-page history: when did the Wayback Machine first see this primary page?
-        async with sem:
-            try:
-                ts = await sources.wayback_first(c, r["url"])
-                r["first_capture"] = ts.isoformat() if ts else None
-            except Exception:
-                r["first_capture"] = None
-
-    await asyncio.gather(*(cap(r) for r in st.refs if r["kind"] == "P" and "first_capture" not in r))
+                       note="user-supplied primary source", published=(p.meta or {}).get("published"))
+    for r in st.refs:
+        _start_ref_capture(c, st, r)
+    pending = [t for t in st.bg_tasks if not t.done()]
+    late = await within(ARCHIVE_SECONDS / 2, pending) if pending else 0
+    st.bg_tasks.clear()
+    for r in st.refs:
+        r.pop("_capturing", None)
+        r.setdefault("first_capture", None)
+    if late:
+        st.emit("evidence", f"{late} primary-page archive lookups skipped at the time budget")
     st.refs.sort(key=lambda r: -r["weight"])
     prim = sum(1 for r in st.refs if r["weight"] >= 0.75)
     st.emit("evidence", f"{len(st.refs)} reference docs ranked ({prim} primary-type)")
@@ -601,6 +738,7 @@ def build_result(st):
                                                      "stance")} for x in st.evidence_pack],
         "primary_hint": st.fact.get("primary_hint", ""),
         "image": st.image,
+        "timings": st.timings,
     })
     return st.result
 

@@ -53,16 +53,17 @@ def build_graph(st):
 
 def claim_review_origin(st, M):
     """Earliest claim date (and most common claimant) from matched ClaimReview fact-check records."""
-    recs = []
+    recs, seen_at = [], []
     for e in M.values():
         d = parse_iso(e.meta.get("claim_date") or "")
         if d:
             recs.append((d, e.meta.get("claimant")))
+        seen_at += e.meta.get("claim_appearances") or []
     if not recs:
         return None
     claimants = Counter(c for _, c in recs if c)
     return {"date": min(d for d, _ in recs), "claimant": claimants.most_common(1)[0][0] if claimants else None,
-            "n": len(recs)}
+            "n": len(recs), "appearances": list(dict.fromkeys(seen_at))[:8]}
 
 
 def origin_analysis(st, now=None):
@@ -163,6 +164,8 @@ def origin_analysis(st, now=None):
                        + f" ({reviewed['n']} ClaimReview record(s))"
                        + (" - earlier than anything observed here" if reviewed["date"] < t["ts"] - timedelta(days=2)
                           else ""))
+        if reviewed.get("appearances"):
+            bullets.append("Fact-checkers saw the claim at: " + ", ".join(reviewed["appearances"][:4]))
     if only_debunks:
         bullets.append("Only debunks / fact-checks were found, so this is the earliest observed COVERAGE of the "
                        "claim; the claim itself circulated earlier from an unobserved source")

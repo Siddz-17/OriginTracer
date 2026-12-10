@@ -65,6 +65,37 @@ least 50% when only debunks were found). Both are heuristics, not calibrated.
   candidates and rejects ones that do not assert the claim; origin is then re-scored. Wayback captures more
   than `WAYBACK_MAX_LEAD_DAYS` (45) before an article's date are ignored as URL reuse.
 
+## Speed and extraction
+A run spends almost all its time waiting on the network, so the pipeline is built to never wait on one slow thing:
+* **Overlapped phases.** Archive first-capture lookups (Wayback + archive.today), article / citation-chain fetching
+  and Wikipedia run at the same time; origin is scored afterwards, once page dates are known.
+* **Worker-pool fetching.** `TRACER_FETCH_CONCURRENCY` (12) workers share one priority queue (reputable outlets
+  first, then citation hops). Google News decoding, download and parsing overlap per page, so a slow site delays
+  only itself. Parsing (Trafilatura, lxml, JSON-LD, PDF) runs in threads, off the event loop.
+* **Deadlines everywhere.** Per discovery query (`TRACER_SOURCE_TIMEOUT` 20 s), per page (10 s), per archive lookup
+  (8 s), and whole-phase budgets for archives (20 s) and evidence fetching (45 s). Whatever is late is skipped and
+  logged, never waited on.
+* **Fetched once.** The RSS feeds are downloaded once per run in parallel (they were re-downloaded one after
+  another for every query), and URLs are de-duplicated after stripping tracking parameters.
+* **Persistent cache** (`tracer/cache.py`, SQLite, `TRACER_CACHE=0` to disable): decoded Google News links, archive
+  first captures, parsed pages and recent failures, so repeat and overlapping claims skip those round-trips.
+* **Timings** per phase are in `result["timings"]`, the report and the event log.
+
+On a simulated network with realistic latencies (slow and bot-blocking sites, archive.today stalls), a two-round
+run went from 128 s to 37 s with the same evidence collected, and 26 s for a repeat with a warm cache.
+
+Every downloaded page now yields more than its text: its **publication date** (JSON-LD, `article:published_time`
+and other meta tags, `<time>`; never guessed from dates inside linked URLs), author, site name, canonical URL,
+language, and any **schema.org ClaimReview** blocks. That information is used:
+* undated web results and GDELT "seen" dates are replaced by the page's own publication date, so origin timing
+  uses when an article was published, not when a crawler noticed it;
+* fact-check pages' ClaimReview gives the rating, the exact claim reviewed, the claimant, the date the claim was
+  made and where it appeared, with no Google Fact Check API key. Ratings feed stance and the fact-checker consensus,
+  claim dates and appearances feed the origin analysis, and the reviewed claim is shown to the LLM so it can check
+  that a fact-check is about *this* claim;
+* PDFs (court filings, agency reports, papers) are read with pypdf instead of skipped; up to 20,000 characters of
+  each article are kept, so the best passage can come from deep in a long piece.
+
 ## Optional data sources (free keys, switched on by `.env`)
 | Key | Adds |
 |---|---|
@@ -135,7 +166,7 @@ python -m tracer.cli "Apple is shutting down iCloud" --out report               
 docker compose up -d db && uvicorn tracer.api:app --reload                         # API + Postgres
 curl -X POST localhost:8000/runs -H 'content-type: application/json' -d '{"claim":"Apple is shutting down iCloud"}'
 curl localhost:8000/runs/<id>/events ; curl localhost:8000/runs/<id>/report
-python tests/test_smoke.py                                                         # offline tests (12)
+python tests/test_smoke.py                                                         # offline tests (18)
 ```
 Postgres holds everything relationally (`runs`, `events`, `evidence`, `variants`, `refs`, final result as JSONB).
 No graph DB: variants carry `parent`, evidence carries `variant`; add Neo4j only if graph queries get hairy.
